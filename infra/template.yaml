@@ -1,0 +1,377 @@
+
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Student EHR and secure health information exchange demo using synthetic data only.
+
+Parameters:
+  AllowedOrigin:
+    Type: String
+    Default: http://127.0.0.1:5173
+    Description: Frontend origin. Must match the browser URL.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 7
+    AllowedValues:
+      - 1
+      - 3
+      - 5
+      - 7
+      - 14
+    Description: CloudWatch log retention period.
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 10
+    MemorySize: 128
+    Environment:
+      Variables:
+        RECORDS_TABLE: !Ref RecordsTable
+        CONSENTS_TABLE: !Ref ConsentsTable
+        AUDIT_TABLE: !Ref AuditLogsTable
+        DOCUMENTS_TABLE: !Ref DocumentsTable
+        DOCUMENTS_BUCKET: !Ref DocumentsBucket
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+    LoggingConfig:
+      LogFormat: JSON
+
+Resources:
+
+  # Cognito user pool
+  EHRUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: true
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+
+  # Patient role
+  PatientGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: patient
+      UserPoolId: !Ref EHRUserPool
+      Description: Synthetic patient demo users.
+
+  # Doctor role
+  DoctorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: doctor
+      UserPoolId: !Ref EHRUserPool
+      Description: Synthetic doctor demo users.
+
+  # Web application client
+  EHRUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref EHRUserPool
+      ClientName: !Sub '${AWS::StackName}-web-client'
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  # Health records table
+  RecordsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-records'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: recordId
+          AttributeType: S
+        - AttributeName: patientSub
+          AttributeType: S
+      KeySchema:
+        - AttributeName: recordId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: byPatient
+          KeySchema:
+            - AttributeName: patientSub
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+
+  # Consent table
+  ConsentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-consents'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: consentId
+          AttributeType: S
+        - AttributeName: patientSub
+          AttributeType: S
+        - AttributeName: doctorSub
+          AttributeType: S
+      KeySchema:
+        - AttributeName: consentId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: byPatient
+          KeySchema:
+            - AttributeName: patientSub
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: byDoctor
+          KeySchema:
+            - AttributeName: doctorSub
+              KeyType: S
+          Projection:
+            ProjectionType: ALL
+
+  # Audit log table
+  AuditLogsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-audit'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: auditId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: auditId
+          KeyType: HASH
+
+  # Document metadata table; file bytes remain in S3
+  DocumentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-documents'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: documentId
+          AttributeType: S
+        - AttributeName: patientSub
+          AttributeType: S
+      KeySchema:
+        - AttributeName: documentId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: byPatient
+          KeySchema:
+            - AttributeName: patientSub
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  # Private bucket for EHR documents
+  DocumentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # HTTP API
+  EHRHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowHeaders:
+          - authorization
+          - content-type
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - OPTIONS
+        MaxAge: 300
+      Auth:
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: '$request.header.Authorization'
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${EHRUserPool}'
+              audience:
+                - !Ref EHRUserPoolClient
+
+  # Backend Lambda function
+  RecordsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-RecordsFunction'
+      CodeUri: ../backend/
+      Handler: src/handlers/index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RecordsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ConsentsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AuditLogsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DocumentsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub '${DocumentsBucket.Arn}/*'
+
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /health
+            Method: GET
+
+        Me:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /me
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+
+        Records:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /records
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+
+        CreateRecord:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /records
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwt
+
+        Record:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /records/{recordId}
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+
+        UpdateRecord:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /records/{recordId}
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoJwt
+
+        Consents:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /consents
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+
+        CreateConsent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /consents
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwt
+
+        UpdateConsent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /consents/{consentId}
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoJwt
+
+        ExchangeRecords:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EHRHttpApi
+            Path: /exchanges/{patientId}/records
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+
+    Metadata:
+      BuildMethod: nodejs22.x
+
+  # Lambda log group with retention
+  RecordsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-RecordsFunction'
+      RetentionInDays: !Ref LogRetentionDays
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the HTTP API
+    Value: !Sub 'https://${EHRHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref EHRUserPool
+
+  UserPoolClientId:
+    Description: Cognito app client ID
+    Value: !Ref EHRUserPoolClient
+
+  DocumentsBucketName:
+    Description: Private S3 bucket for synthetic EHR documents
+    Value: !Ref DocumentsBucket
+
+  DocumentsTableName:
+    Description: DynamoDB table for document metadata
+    Value: !Ref DocumentsTable
+
+  Region:
+    Description: AWS Region
+    Value: !Ref AWS::Region

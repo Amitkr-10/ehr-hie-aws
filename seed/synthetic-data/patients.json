@@ -1,0 +1,12 @@
+[
+  {
+    "demoLabel": "Synthetic Patient A",
+    "role": "patient",
+    "email": "patient-a@example.test"
+  },
+  {
+    "demoLabel": "Synthetic Patient B",
+    "role": "patient",
+    "email": "patient-b@example.test"
+  }
+]
